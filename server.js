@@ -13,6 +13,7 @@ const coll = require("./lib/collections");
 const { pgDriver } = require("./lib/rows-pg");
 const moySkladModule = require("./lib/moysklad");
 const backupModule = require("./lib/backup");
+const { startWithRetry } = require("./lib/startup");
 
 const app = express();
 const PORT = process.env.PORT || 3000;
@@ -128,10 +129,14 @@ function makePgStore() {
   const pool = new Pool({
     connectionString: DATABASE_URL,
     ssl: { rejectUnauthorized: false },
+    connectionTimeoutMillis: 10000,
   });
   pool.on("error", (err) => console.error("❌ Ошибка соединения с PostgreSQL:", err.message));
 
-  const ready = pool.query(`
+  let initializing = null;
+  function init() {
+    if (initializing) return initializing;
+    initializing = pool.query(`
     CREATE TABLE IF NOT EXISTS kv_store (
       project TEXT NOT NULL,
       key TEXT NOT NULL,
@@ -139,11 +144,14 @@ function makePgStore() {
       updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
       PRIMARY KEY (project, key)
     );
-  `).then(() => {
-    console.log(`✅ Подключено к PostgreSQL, проект: "${PROJECT_NAME}"`);
-  }).catch((err) => {
-    console.error("❌ Не удалось подключиться к PostgreSQL:", err.message);
-  });
+    `).then(() => {
+      console.log(`✅ Подключено к PostgreSQL, проект: "${PROJECT_NAME}"`);
+    }).catch((err) => {
+      initializing = null; // следующая попытка действительно повторит запрос
+      throw err;
+    });
+    return initializing;
+  }
 
   // Значение читаем сразу как текст (value::text) — без лишнего разбора и повторной
   // сборки JSON на каждом запросе. Историческая особенность: часть старых значений
@@ -164,9 +172,9 @@ function makePgStore() {
 
   return {
     pool,
-    ready,
+    init,
     async list(prefix) {
-      await ready;
+      await init();
       const { rows } = await pool.query(
         "SELECT key FROM kv_store WHERE project = $1 AND left(key, $3) = $2",
         [PROJECT_NAME, prefix, prefix.length]
@@ -174,7 +182,7 @@ function makePgStore() {
       return rows.map((r) => r.key);
     },
     async get(key) {
-      await ready;
+      await init();
       const { rows } = await pool.query(
         "SELECT value::text AS v FROM kv_store WHERE project = $1 AND key = $2",
         [PROJECT_NAME, key]
@@ -183,7 +191,7 @@ function makePgStore() {
       return normalize(rows[0].v);
     },
     async getWithVersion(key) {
-      await ready;
+      await init();
       const { rows } = await pool.query(
         `SELECT value::text AS v, ${VERSION_SQL} AS ver FROM kv_store WHERE project = $1 AND key = $2`,
         [PROJECT_NAME, key]
@@ -192,7 +200,7 @@ function makePgStore() {
       return { value: normalize(rows[0].v), version: rows[0].ver };
     },
     async version(key) {
-      await ready;
+      await init();
       const { rows } = await pool.query(
         `SELECT ${VERSION_SQL} AS ver FROM kv_store WHERE project = $1 AND key = $2`,
         [PROJECT_NAME, key]
@@ -200,7 +208,7 @@ function makePgStore() {
       return rows.length ? rows[0].ver : undefined;
     },
     async set(key, value) {
-      await ready;
+      await init();
       // Пришла готовая JSON-строка — записываем её КАК ЕСТЬ, без повторного
       // оборачивания: Postgres сам сохранит её как настоящий JSONB-массив/объект.
       const jsonText = typeof value === "string" ? value : JSON.stringify(value);
@@ -213,7 +221,7 @@ function makePgStore() {
       );
     },
     async del(key) {
-      await ready;
+      await init();
       const { rowCount } = await pool.query(
         "DELETE FROM kv_store WHERE project = $1 AND key = $2",
         [PROJECT_NAME, key]
@@ -266,62 +274,64 @@ async function storeSetJSON(key, value) {
 // ===================== Запуск хранения в таблицах =====================
 // 1. Создаём таблицы (если их ещё нет).
 // 2. Самопроверка: прогоняем на служебной таблице набор действий и сверяем результат с
-//    эталоном. Если база ведёт себя не так, как ожидается, — таблицы не включаем и
-//    продолжаем работать по-старому (данные при этом не трогаем).
+//    эталоном. При ошибке доступ к данным закрыт: временный сбой повторяем,
+//    а при несовпадении данных ждём исправления причины.
 // 3. Первый запуск: переносим все разделы из старого хранилища в таблицы одной
 //    транзакцией и сверяем каждый раздел с оригиналом. Не сошлось хоть что-то — откат,
-//    работаем по-старому. Старые данные в kv_store остаются на месте как страховка.
+//    доступ остаётся закрытым. Старые данные в kv_store сохраняются как страховка.
 const DATA_KEYS = Object.keys(coll.SPECS).filter((k) => !coll.SPECS[k].internal);
 async function initTables() {
+  if (store.init) await store.init();
+  const markerRaw = await store.get("_tables");
+  const marker = markerRaw ? JSON.parse(markerRaw) : null;
   if (process.env.STORAGE_MODE === "kv") {
+    if (marker) throw new Error("Данные уже перенесены в таблицы — STORAGE_MODE=kv включит устаревшие данные. Уберите эту настройку");
     console.log("⚠️  STORAGE_MODE=kv — таблицы отключены, данные хранятся по-старому");
     return;
   }
-  if (store.ready) await store.ready;
   const driver = store.pool ? pgDriver(store.pool, PROJECT_NAME) : coll.memoryDriver(path.join(store.dataDir, "tables.json"));
-  const markerRaw = await store.get("_tables");
-  const marker = markerRaw ? JSON.parse(markerRaw) : null;
-  try {
-    await driver.ensure(Object.keys(coll.SPECS));
-    const problem = await coll.selfCheck(driver);
-    if (problem) throw new Error("самопроверка таблиц не пройдена — " + problem);
-  } catch (e) {
-    if (marker) throw e; // данные уже в таблицах — работать по-старому нельзя, это были бы устаревшие данные
-    console.error("❌ Таблицы не включены, работаем по-старому:", e.message);
-    return;
-  }
+  await driver.ensure(Object.keys(coll.SPECS));
+  const problem = await coll.selfCheck(driver, { throwOnError: true });
+  if (problem) throw new Error("самопроверка таблиц не пройдена — " + problem);
   if (!marker) {
-    try {
-      const summary = [];
-      await driver.tx(async (t) => {
-        for (const key of DATA_KEYS) {
-          const raw = await store.get(key);
-          if (raw === undefined || raw === null) continue;
-          const value = JSON.parse(raw);
-          if (value === null) continue;
-          const spec = coll.SPECS[key];
-          await t.clear(key);
-          const report = await coll.syncAll(t, key, value);
-          const expected = coll.rowsToValue(spec, coll.valueToRows(spec, value).rows);
-          const actual = await coll.readValue(t, key);
-          if (!coll.deepEqual(expected, actual)) throw new Error(`раздел «${key}» после переноса не совпал с оригиналом`);
-          await t.bump(key);
-          const n = spec.kind === "array" ? actual.length : Object.keys(actual).length;
-          summary.push(`${key}: ${n}` + (report.skipped || report.duplicates ? ` (пропущено без ключа: ${report.skipped}, повторов ключа: ${report.duplicates})` : ""));
+    const summary = [];
+    const migrationMarker = { version: 1, migratedAt: new Date().toISOString() };
+    await driver.tx(async (t) => {
+      for (const key of DATA_KEYS) {
+        const raw = await store.get(key);
+        const value = raw === undefined || raw === null ? null : JSON.parse(raw);
+        const spec = coll.SPECS[key];
+        const existing = await coll.readValue(t, key);
+        const hasRows = spec.kind === "array" ? existing.length > 0 : Object.keys(existing).length > 0;
+        const expected = value === null ? null : coll.rowsToValue(spec, coll.valueToRows(spec, value).rows);
+        // Старый запуск мог сохранить таблицы, но не успеть записать маркер.
+        // Совпавшие данные принимаем без перезаписи; различающиеся не затираем KV.
+        if (hasRows || (await t.version(key)) !== "0") {
+          if (expected === null || !coll.deepEqual(expected, existing)) {
+            throw new Error(`В разделе «${key}» есть данные таблицы без маркера миграции, отличающиеся от kv_store. Перенос остановлен, данные сохранены`);
+          }
+          summary.push(`${key}: уже перенесено и сверено`);
+          continue;
         }
-      });
-      await store.set("_tables", JSON.stringify({ version: 1, migratedAt: new Date().toISOString() }));
-      console.log("📋 Данные перенесены в таблицы и сверены с оригиналом — " + (summary.join("; ") || "переносить было нечего"));
-    } catch (e) {
-      console.error("❌ Перенос в таблицы не выполнен, работаем по-старому (данные не изменены):", e.message);
-      return;
-    }
+        if (value === null) continue;
+        await t.clear(key);
+        const report = await coll.syncAll(t, key, value);
+        const actual = await coll.readValue(t, key);
+        if (!coll.deepEqual(expected, actual)) throw new Error(`раздел «${key}» после переноса не совпал с оригиналом`);
+        await t.bump(key);
+        const n = spec.kind === "array" ? actual.length : Object.keys(actual).length;
+        summary.push(`${key}: ${n}` + (report.skipped || report.duplicates ? ` (пропущено без ключа: ${report.skipped}, повторов ключа: ${report.duplicates})` : ""));
+      }
+      // В PostgreSQL маркер и данные сохраняются одним COMMIT. При потере
+      // ответа повторный запуск увидит маркер и не перенесёт старые данные снова.
+      if (store.pool) await t.setMigrationMarker(migrationMarker);
+    });
+    if (!store.pool) await store.set("_tables", JSON.stringify(migrationMarker));
+    console.log("📋 Данные перенесены в таблицы и сверены с оригиналом — " + (summary.join("; ") || "переносить было нечего"));
   }
   tables = driver;
   console.log(`✅ Данные хранятся в таблицах (${driver.name}), самопроверка пройдена`);
 }
-const dataReady = initTables();
-dataReady.catch((e) => console.error("❌ ХРАНИЛИЩЕ НЕДОСТУПНО:", e.message));
 
 // Очередь на каждый ключ: "прочитать → изменить → записать" для одного и того же
 // ключа выполняется строго по одному, чтобы два одновременных запроса не затёрли
@@ -452,7 +462,7 @@ let usersCache = null; // { at, users }
 const USERS_CACHE_MS = 10 * 1000;
 async function getUsers() {
   if (usersCache && Date.now() - usersCache.at < USERS_CACHE_MS) return usersCache.users;
-  const users = (await storeGetJSON("users", [])) || [];
+  const users = (await storeGetJSONStrict("users", [])) || [];
   usersCache = { at: Date.now(), users: Array.isArray(users) ? users : [] };
   return usersCache.users;
 }
@@ -477,18 +487,30 @@ async function mutateUsers(fn) {
 const SESSION_COOKIE = "pt_sid";
 const sessions = new Map(); // хеш ключа → { userId, createdAt, lastSeenAt }
 let sessionsDirty = false;
-const sessionsReady = (async () => {
-  try {
-    const saved = (await storeGetJSON("_sessions", {})) || {};
-    const now = Date.now();
-    for (const [h, s] of Object.entries(saved)) {
-      if (s && s.userId && now - (s.lastSeenAt || s.createdAt || 0) < auth.SESSION_TTL_MS) sessions.set(h, s);
-    }
-  } catch (e) {
-    console.error("Не удалось загрузить сессии:", e.message);
+async function loadSessions() {
+  const saved = await storeGetJSONStrict("_sessions", {});
+  if (!saved || typeof saved !== "object" || Array.isArray(saved)) throw new Error("Некорректный формат сохранённых сессий");
+  const loaded = new Map();
+  const now = Date.now();
+  for (const [h, s] of Object.entries(saved)) {
+    if (s && s.userId && now - (s.lastSeenAt || s.createdAt || 0) < auth.SESSION_TTL_MS) loaded.set(h, s);
   }
-})();
+  sessions.clear();
+  for (const [h, s] of loaded) sessions.set(h, s);
+}
+let tablesInitialized = false;
+const storageStartup = startWithRetry(async () => {
+  if (!tablesInitialized) {
+    await initTables();
+    tablesInitialized = true;
+  }
+  await loadSessions();
+  console.log("✅ Хранилище и сессии готовы — вход в приложение доступен");
+});
+const dataReady = storageStartup.ready;
+
 async function saveSessions() {
+  if (storageStartup.status !== "ready") return; // не записывать пустую карту до загрузки из БД
   sessionsDirty = false;
   try {
     await withKeyLock("_sessions", () => storeSetJSON("_sessions", Object.fromEntries(sessions)));
@@ -497,8 +519,10 @@ async function saveSessions() {
     console.error("Не удалось сохранить сессии:", e.message);
   }
 }
-const sessionsTimer = setInterval(() => { if (sessionsDirty) saveSessions(); }, 10 * 60 * 1000);
-if (sessionsTimer.unref) sessionsTimer.unref();
+dataReady.then(() => {
+  const sessionsTimer = setInterval(() => { if (sessionsDirty) saveSessions(); }, 10 * 60 * 1000);
+  if (sessionsTimer.unref) sessionsTimer.unref();
+}, () => {});
 
 const isHttps = (req) => req.secure || String(req.headers["x-forwarded-proto"] || "").split(",")[0].trim() === "https";
 function setSessionCookie(req, res, token) {
@@ -512,7 +536,7 @@ function clearSessionCookie(req, res) {
   res.set("Set-Cookie", parts.join("; "));
 }
 async function startSession(req, res, user) {
-  await sessionsReady;
+  await dataReady;
   const token = auth.newToken();
   const now = Date.now();
   sessions.set(auth.sha256hex(token), { userId: user.id, createdAt: now, lastSeenAt: now, device: auth.parseDevice(req.headers["user-agent"]) });
@@ -536,8 +560,11 @@ app.use("/api", (req, res, next) => {
     if (req.method !== "GET" && req.method !== "HEAD" && !req.headers["x-requested-with"]) {
       throw new HttpError(403, "Запрос отклонён");
     }
-    try { await dataReady; } catch (e) { throw new HttpError(503, "Хранилище данных недоступно — подробности в логах приложения"); }
-    await sessionsReady;
+    if (storageStartup.status !== "ready") {
+      if (storageStartup.status === "failed") throw new HttpError(503, "Хранилище данных недоступно — подробности в логах приложения");
+      res.set("Retry-After", "5");
+      throw new HttpError(503, "База данных ещё недоступна. Подключение восстанавливается автоматически — повторите вход через несколько секунд");
+    }
     req.user = null;
     const token = auth.parseCookies(req.headers.cookie)[SESSION_COOKIE];
     if (token) {
@@ -1441,7 +1468,7 @@ async function encryptStoredSecrets() {
     console.error("Не удалось зашифровать сохранённые секреты:", e.message);
   }
 }
-setTimeout(encryptStoredSecrets, 3 * 1000);
+dataReady.then(() => setTimeout(encryptStoredSecrets, 3 * 1000), () => {});
 
 // Полная копия для отправки вне Timeweb и для скачивания: всё, что есть в ежедневном снимке, плюс
 // чат (без звука голосовых), журнал движений упаковки, журналы входов и действий администратора.
@@ -1466,9 +1493,11 @@ async function buildBackupData() {
 }
 backupModule.register(app, { requireAdmin, wrap, HttpError, storeGetJSON: async (k, f) => { const v = await storeGetJSON(k, f); return /^snapshot:/.test(k) && v ? sanitizeBackupData(v) : v; }, storeSetJSON, secrets, buildBackupData, moscowDateStr, dataReady });
 
-const snapshotTimer = setInterval(ensureDailySnapshot, 30 * 60 * 1000);
-if (snapshotTimer.unref) snapshotTimer.unref();
-setTimeout(ensureDailySnapshot, 15 * 1000);
+dataReady.then(() => {
+  const snapshotTimer = setInterval(ensureDailySnapshot, 30 * 60 * 1000);
+  if (snapshotTimer.unref) snapshotTimer.unref();
+  setTimeout(ensureDailySnapshot, 15 * 1000);
+}, () => {});
 
 // ===================== Синхронизация каталога с «Моим складом» =====================
 // Вся логика — в lib/moysklad.js. Когда «Мой склад» подключён, синхронизация с Ozon отключается.

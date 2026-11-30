@@ -1,11 +1,12 @@
 {
   "name": "packer-tracker-server",
-  "version": "3.21.0",
+  "version": "3.21.1",
   "description": "Складской учёт — сервер (Node.js/Express) + интерфейс, который сервер собирает сам при запуске",
   "main": "server.js",
   "scripts": {
     "start": "node server.js",
-    "build": "node lib/build.js"
+    "build": "node lib/build.js",
+    "test": "node --test test/*.test.js"
   },
   "engines": {
     "node": ">=18"
