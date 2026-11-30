@@ -6,6 +6,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { DEFAULT_PACKAGING_OPTIONS, SEED_CATALOG } from "./data/seed.js";
 import { DAY_MS, DEFAULT_PACKAGING_WORKS, resolvePackagingWorks, applyPackagingTypes, cleanCustomPackagingTypes, suggestTypePrefix, NO_PACKAGING, WORK_PREFIX, isNoMaterialId, isWorkId, PACKAGING_TYPES, PAGE_ROWS, STR, buildPackagingSkuName, defaultChatFromTs, defaultEntriesFrom, defaultLast7Days, defaultPayPeriod, fmtDate, fmtDuration, getMultiplicity, localDateStr, packagingDefaultMultiplicity, packagingTypeLabel, pad2, roundUpToMultiple, shiftDays, shiftMonths, todayStr, uid } from "./lib/helpers.js";
 import { api, safeGet, safeSet, serverFetch, sharedKeyMissing } from "./lib/server.js";
+import { createEntriesQueue, OFFLINE_QUEUE_KEY } from "./lib/offline-entries.js";
 import { playBeep, playVibrate } from "./lib/sound.js";
 import { qrSvg } from "./qr.js";
 import { AdminEmployees } from "./screens/admin-employees.jsx";
@@ -26,7 +27,8 @@ import { FontLinks, GlobalStyle } from "./ui/styles.jsx";
 export default function App() {
   const [loading, setLoading] = useState(true);
   const [isOnline, setIsOnline] = useState(typeof navigator !== "undefined" ? navigator.onLine : true);
-  const [pendingSyncCount, setPendingSyncCount] = useState(0);
+  const [entrySyncState, setEntrySyncState] = useState({ count: 0, blockedCount: 0, sending: false, error: "", storageError: "" });
+  const pendingSyncCount = entrySyncState.count;
   const [pullDistance, setPullDistance] = useState(0);
   const [refreshing, setRefreshing] = useState(false);
   const pullStartYRef = useRef(null);
@@ -117,6 +119,48 @@ export default function App() {
   const [employeeQuickReplies, setEmployeeQuickReplies] = useState(DEFAULT_EMPLOYEE_QUICK_REPLIES);
 
   const [currentUser, setCurrentUser] = useState(null);
+  const currentUserRef = useRef(null);
+  const sessionEpochRef = useRef(0);
+  const entriesReadRef = useRef(0);
+  const entriesExtendRef = useRef(null);
+  const entriesQueueRef = useRef(null);
+  const entryContext = () => ({ userId: currentUserRef.current ? String(currentUserRef.current.id) : null, epoch: sessionEpochRef.current });
+  const sameEntryContext = (context) => {
+    const now = entryContext();
+    return context.userId === now.userId && context.epoch === now.epoch;
+  };
+  if (!entriesQueueRef.current) {
+    entriesQueueRef.current = createEntriesQueue({
+      storage: { getItem: (key) => localStorage.getItem(key), setItem: (key, value) => localStorage.setItem(key, value) },
+      getContext: entryContext,
+      isOnline: () => navigator.onLine !== false,
+      send: (entry) => window.storage.api("/api/kv/entries/patch", {
+        ops: { kind: "array", keyField: "id", createOnly: true, remove: [], patch: [], upsert: [{ item: entry }] },
+      }),
+      onChange: (change) => {
+        if (change.type === "acknowledged") entriesReadRef.current++;
+        setEntrySyncState(entriesQueueRef.current.snapshot(currentUserRef.current && currentUserRef.current.id));
+      },
+    });
+  }
+  const entriesQueue = entriesQueueRef.current;
+  const withPendingEntries = (rows, user = currentUserRef.current) => {
+    if (!user) return [];
+    const visible = (Array.isArray(rows) ? rows : []).filter((entry) => user.role === "admin" || entry.employeeId === user.id);
+    try { return entriesQueue.merge(visible, user.id); } catch (e) { return visible; }
+  };
+  // Смена сессии видна async-обработчикам сразу, ещё до следующего React render.
+  const activateSession = (user) => {
+    sessionEpochRef.current++;
+    entriesReadRef.current++;
+    entriesExtendRef.current = null;
+    currentUserRef.current = user;
+    setCurrentUser(user);
+    setEntries(withPendingEntries([], user));
+    setEntriesLoadingMore(false);
+    setEntrySyncState(entriesQueue.snapshot(user && user.id));
+  };
+  useEffect(() => { currentUserRef.current = currentUser; }, [currentUser]);
   const [serverHasAdmin, setServerHasAdmin] = useState(true); // есть ли уже администратор (сообщает сервер)
   const [registrationOpen, setRegistrationOpen] = useState(false); // разрешена ли самостоятельная регистрация
   const [authBusy, setAuthBusy] = useState(false);
@@ -254,10 +298,22 @@ export default function App() {
     return "/api/entries" + (q.length ? "?" + q.join("&") : "");
   };
   const loadEntriesWindow = async () => {
+    const context = entryContext();
+    const requestId = ++entriesReadRef.current;
+    const from = entriesFromRef.current;
     try {
-      const r = await window.storage.getCached(entriesPath(entriesFromRef.current), "entries-window");
-      return Array.isArray(r.data.rows) ? r.data.rows : null;
-    } catch (e) { return null; }
+      const r = await window.storage.getCached(entriesPath(from), "entries-window");
+      return { rows: Array.isArray(r.data.rows) ? r.data.rows : null, context, requestId, from };
+    } catch (e) { return { rows: null, context, requestId, from }; }
+  };
+  const applyEntriesRead = (loaded, previous, user = currentUserRef.current) => {
+    if (!sameEntryContext(loaded.context)) return previous;
+    if (loaded.rows === null || loaded.requestId !== entriesReadRef.current) return withPendingEntries(previous, user);
+    const returned = new Set(loaded.rows.map((entry) => String(entry.id)));
+    // Пока читалось текущее окно, пользователь мог догрузить более старые даты.
+    // Ответ заменяет только свой диапазон; уже загруженная история сохраняется.
+    const earlier = loaded.from ? previous.filter((entry) => entry.date < loaded.from && !returned.has(String(entry.id))) : [];
+    return withPendingEntries([...earlier, ...loaded.rows], user);
   };
   const loadChatWindow = async () => {
     try {
@@ -270,22 +326,30 @@ export default function App() {
   // Догрузить более ранние записи: newFrom — новая начальная дата, null — все записи
   const extendEntriesWindow = async (newFrom) => {
     const cur = entriesFromRef.current;
-    if (cur === null || (newFrom !== null && newFrom >= cur)) return;
-    entriesFromRef.current = newFrom; // сразу, чтобы повторные вызовы не запускали вторую загрузку
+    if (cur === null || (newFrom !== null && newFrom >= cur) || entriesExtendRef.current) return;
+    const context = entryContext();
+    const request = {};
+    entriesExtendRef.current = request;
     setEntriesLoadingMore(true);
     try {
       const data = await window.storage.api(entriesPath(newFrom, shiftDays(cur, -1)));
+      if (!sameEntryContext(context) || entriesExtendRef.current !== request) return;
       const older = Array.isArray(data.rows) ? data.rows : [];
+      entriesFromRef.current = newFrom;
       setEntries((prev) => {
-        const have = new Set(prev.map((e) => e.id));
-        return [...older.filter((e) => !have.has(e.id)), ...prev];
+        const have = new Set(older.map((e) => e.id));
+        return withPendingEntries([...older, ...prev.filter((e) => !have.has(e.id))]);
       });
       setEntriesFrom(newFrom);
     } catch (e) {
-      entriesFromRef.current = cur;
+      if (!sameEntryContext(context) || entriesExtendRef.current !== request) return;
       setToast("Не удалось загрузить более ранние записи: " + (e.message || "нет связи"));
+    } finally {
+      if (sameEntryContext(context) && entriesExtendRef.current === request) {
+        entriesExtendRef.current = null;
+        setEntriesLoadingMore(false);
+      }
     }
-    setEntriesLoadingMore(false);
   };
   const loadOlderChat = async () => {
     const prevTs = chatFromTsRef.current;
@@ -309,7 +373,8 @@ export default function App() {
   // userHint — кто сейчас вошёл (передаётся сразу после входа, когда состояние
   // currentUser ещё не успело обновиться)
   const loadSharedData = async (userHint) => {
-    const me = userHint || currentUser;
+    const me = userHint || currentUserRef.current;
+    const context = entryContext();
     // Разделы, которые сервер отдаёт только администратору, сотрудник даже не запрашивает
     const adminOnly = (key, fallback) => (me && me.role === "admin" ? safeGet(key, true, fallback) : Promise.resolve(fallback));
     // Все разделы запрашиваются одновременно, а не по очереди — приложение открывается быстрее
@@ -317,7 +382,7 @@ export default function App() {
       safeGet("users", true, []),
       safeGet("catalog", true, null),
       safeGet("packagingOptions", true, null),
-      loadEntriesWindow().then((rows) => rows || []),
+      loadEntriesWindow(),
       safeGet("timerSessions", true, []),
       adminOnly("priceHistory", []),
       safeGet("customBarcodes", true, []),
@@ -331,6 +396,7 @@ export default function App() {
       safeGet("productPackagingLinks", true, {}),
       safeGet("settings", true, { currency: "₽", showEmployeeTotals: true }),
     ]);
+    if (!sameEntryContext(context)) return [];
     // Начальный каталог и цены записываются на сервер только в одном случае: сервер
     // точно ответил, что таких данных ещё нет (самый первый запуск), и вошёл администратор.
     // Если каталог просто не удалось прочитать (сбой связи/сервера) — НИЧЕГО не записываем:
@@ -342,6 +408,7 @@ export default function App() {
         if (me && me.role === "admin") await safeSet("catalog", cat, true, undefined);
       } else cat = [];
     }
+    if (!sameEntryContext(context)) return [];
     setCatalog(cat);
     let po = poRaw;
     if (po === null) {
@@ -350,6 +417,7 @@ export default function App() {
         if (me && me.role === "admin") await safeSet("packagingOptions", po, true, undefined);
       } else po = [];
     }
+    if (!sameEntryContext(context)) return [];
     setUsers(u);
     // currentUser — отдельный снимок пользователя, сохранённый при входе; если админ
     // поменял его данные (ставку, роль и т.п.), это не подтянется само собой без
@@ -363,7 +431,8 @@ export default function App() {
     setPackagingMaterials(pm);
     setPackagingPurchaseRequest(ppr);
     setProductPackagingLinks(ppl);
-    setEntries(ent);
+    setEntries((prev) => applyEntriesRead(ent, prev, me));
+    setEntrySyncState(entriesQueue.snapshot(me && me.id));
     setTimerSessions(ts);
     setCustomBarcodes(cb);
     setProductImages(pi);
@@ -505,7 +574,9 @@ export default function App() {
         setServerHasAdmin(authState.hasAdmin !== false);
         setRegistrationOpen(authState.registrationOpen === true);
         if (authState.user) {
-          setCurrentUser(authState.user);
+          const previousUserId = await safeGet("session", false, null);
+          if (previousUserId !== authState.user.id) { try { window.storage.resetShared(); } catch (e) {} }
+          activateSession(authState.user);
           await safeSet("session", authState.user.id, false);
           await loadSharedData(authState.user);
         } else {
@@ -517,9 +588,12 @@ export default function App() {
         // устройстве данным, как и раньше; записи уйдут на сервер, когда связь вернётся
         const sessionUserId = await safeGet("session", false, null);
         if (sessionUserId) {
-          const u = await loadSharedData();
+          const u = await safeGet("users", true, []);
           const su = u.find((x) => x.id === sessionUserId);
-          if (su) setCurrentUser(su);
+          if (su) {
+            activateSession(su);
+            await loadSharedData(su);
+          }
         }
       }
 
@@ -1577,11 +1651,13 @@ export default function App() {
       ? (works.length ? `без упаковки — ${worksText} (упаковка не списывается)` : "без упаковки")
       : `с упаковкой «${material.name}»${works.length ? " + " + worksText : ""}`;
     askConfirm(`Добавить ${qty} × ${product.name}${label} ${packagingText}? Дата: ${fmtDate(packDate)}`, async () => {
-      await addPieceEntry(product, qty, opt, mainId, extraWorks);
+      const result = await addPieceEntry(product, qty, opt, mainId, extraWorks);
+      if (!result || !["saved", "queued"].includes(result.status) || !sameEntryContext(result.context)) return;
       // Совпало с вариантом товара — он становится основным (предлагается первым в следующий раз).
       // Не совпало — добавляем/заменяем вариант, только если отмечено «запомнить» (иначе это разовое
       // отличие: что делали, видно в записи, а варианты товара не меняются)
       if (rem.first || rem.match || rem.remember) await addPackagingVariant(product.sku, selectedMaterialId, works, { makeMain: true });
+      if (!sameEntryContext(result.context)) return;
       if (!noPackaging) await deductPackagingStock(selectedMaterialId, qty, product);
     });
   };
@@ -1795,50 +1871,55 @@ export default function App() {
     }
     setChatRecording(false);
   };
-  const OFFLINE_QUEUE_KEY = "offlinePendingEntries";
-  const loadOfflineQueue = () => {
-    try { return JSON.parse(localStorage.getItem(OFFLINE_QUEUE_KEY) || "[]"); } catch (e) { return []; }
-  };
-  const saveOfflineQueue = (q) => {
-    try { localStorage.setItem(OFFLINE_QUEUE_KEY, JSON.stringify(q)); } catch (e) {}
+  const syncOfflineQueue = async ({ retryBlocked = false, notify = false } = {}) => {
+    const context = entryContext();
+    const result = await entriesQueue.flush({ retryBlocked });
+    if (!sameEntryContext(context)) return { ...result, status: "stale" };
+    setEntrySyncState(entriesQueue.snapshot(context.userId));
+    if (result.sentIds.length) {
+      const loaded = await loadEntriesWindow();
+      if (!sameEntryContext(context)) return { ...result, status: "stale" };
+      if (loaded.rows !== null && loaded.requestId === entriesReadRef.current) {
+        setEntries((prev) => applyEntriesRead(loaded, prev));
+      }
+    }
+    if (notify) {
+      const state = entriesQueue.snapshot(context.userId);
+      setToast(state.storageError || (state.blockedCount ? "Есть записи, отклонённые сервером: " + state.error
+        : state.count ? "Записи сохранены на устройстве и ожидают отправки"
+        : result.sentIds.length ? `Отправлено записей: ${result.sentIds.length}` : "Все записи отправлены"));
+    }
+    return result;
   };
   const persistEntries = async (next, opts = {}) => {
-    setEntries(next);
-    const ok = await safeSet("entries", next, true, entries);
-    // В офлайн-очередь кладём только если причина — отсутствие связи. Если сервер
-    // запись отклонил (нет прав и т.п.), повторять её бесконечно бессмысленно.
-    if (!ok && opts.newEntry && safeSet.lastFailure && safeSet.lastFailure.offline) {
-      // Не удалось отправить на сервер (нет сети) — сама запись всё равно уже
-      // видна локально (setEntries выше), а в очередь на досылку кладём именно
-      // её, чтобы не потерять и отправить, как только связь вернётся
-      const queue = loadOfflineQueue();
-      queue.push(opts.newEntry);
-      saveOfflineQueue(queue);
-      setPendingSyncCount(queue.length);
-    }
-  };
-  const syncOfflineQueue = async () => {
-    const queue = loadOfflineQueue();
-    if (queue.length === 0 || !navigator.onLine) return;
-    try {
-      // Отправляем только сами записи из очереди. Те, что сервер уже получил раньше
-      // (связь оборвалась на ответе), он узнает по ключу и второй раз не добавит.
-      await window.storage.api("/api/kv/entries/patch", { ops: { kind: "array", keyField: "id", remove: [], patch: [], upsert: queue.map((item) => ({ item })) } });
-    } catch (e) {
-      if (e && typeof e.status === "number" && e.status !== 401) {
-        // Сервер отклонил эти записи — убираем их из очереди, иначе они будут
-        // пытаться отправиться вечно
-        saveOfflineQueue([]);
-        setPendingSyncCount(0);
-        setToast("Офлайн-записи не приняты сервером: " + e.message);
+    const context = entryContext();
+    if (!context.userId) return { status: "stale", context };
+    if (opts.newEntry) {
+      try {
+        // Сначала надёжная локальная запись, затем сеть. Даже ответ 503 или
+        // закрытие приложения во время запроса не удаляют ожидающую работу.
+        entriesQueue.enqueue(opts.newEntry);
+      } catch (error) {
+        setEntrySyncState(entriesQueue.snapshot(context.userId));
+        setToast(error.message || "Не удалось сохранить запись на устройстве");
+        return { status: "failed", context };
       }
-      return; // нет связи — попробуем позже
+      setEntries((prev) => withPendingEntries(prev));
+      await syncOfflineQueue();
+      if (!sameEntryContext(context)) return { status: "stale", context };
+      let state = { pending: true, blocked: false };
+      try { state = entriesQueue.statusFor(opts.newEntry.id, context.userId); } catch (e) {}
+      return { status: state.pending ? (state.blocked ? "blocked" : "queued") : "saved", context };
     }
-    saveOfflineQueue([]);
-    setPendingSyncCount(0);
-    const rows = await loadEntriesWindow();
-    if (rows) setEntries(rows);
-    setToast(`Отправлено офлайн-записей: ${queue.length}`);
+    setEntries(withPendingEntries(next));
+    const ok = await safeSet("entries", next, true, entries);
+    return { status: !sameEntryContext(context) ? "stale" : ok ? "saved" : "failed", context };
+  };
+  const showEntrySaved = (result, message) => {
+    if (!result || !sameEntryContext(result.context)) return;
+    if (result.status === "saved") setToast(message);
+    else if (result.status === "queued") setToast("Запись сохранена на устройстве и ожидает отправки");
+    else if (result.status === "blocked") setToast("Запись сохранена на устройстве, но сервер её отклонил. Причина указана вверху экрана.");
   };
 
   // Следим за появлением/пропажей сети: обновляем баннер и пытаемся досослать
@@ -1846,7 +1927,7 @@ export default function App() {
   // "Офлайн" показываем не мгновенно, а с небольшой задержкой — чтобы кратковременные
   // обрывы связи (слабый сигнал) не заставляли баннер мигать туда-обратно и дёргать интерфейс.
   useEffect(() => {
-    setPendingSyncCount(loadOfflineQueue().length);
+    setEntrySyncState(entriesQueue.snapshot(currentUserRef.current && currentUserRef.current.id));
     let offlineTimer = null;
     const handleOnline = () => {
       if (offlineTimer) { clearTimeout(offlineTimer); offlineTimer = null; }
@@ -1859,15 +1940,26 @@ export default function App() {
     };
     window.addEventListener("online", handleOnline);
     window.addEventListener("offline", handleOffline);
+    const handleStorage = (event) => {
+      if (event.key !== OFFLINE_QUEUE_KEY) return;
+      setEntrySyncState(entriesQueue.snapshot(currentUserRef.current && currentUserRef.current.id));
+      setEntries((prev) => withPendingEntries(prev));
+    };
+    window.addEventListener("storage", handleStorage);
     const interval = setInterval(() => { if (navigator.onLine) syncOfflineQueue(); }, 20000);
     syncOfflineQueue();
     return () => {
       window.removeEventListener("online", handleOnline);
       window.removeEventListener("offline", handleOffline);
+      window.removeEventListener("storage", handleStorage);
       if (offlineTimer) clearTimeout(offlineTimer);
       clearInterval(interval);
     };
   }, []);
+  useEffect(() => {
+    setEntrySyncState(entriesQueue.snapshot(currentUser && currentUser.id));
+    if (currentUser) syncOfflineQueue();
+  }, [currentUser && currentUser.id]);
   const persistTimerSessions = async (next) => { setTimerSessions(next); await safeSet("timerSessions", next, true, timerSessions); };
   const persistPriceHistory = async (next) => { setPriceHistory(next); await safeSet("priceHistory", next, true, priceHistory); };
   const persistSettings = async (updates) => {
@@ -1950,7 +2042,7 @@ export default function App() {
   const finishLogin = async (user) => {
     try { window.storage.resetShared(); } catch (e) {}
     setTab("log"); setAdminTab("overview");
-    setCurrentUser(user);
+    activateSession(user);
     setServerHasAdmin(true);
     await safeSet("session", user.id, false);
     await loadSharedData(user);
@@ -2049,7 +2141,7 @@ export default function App() {
 
   // Локальная часть выхода: забываем пользователя и всё, что было скачано для него на это устройство
   const forgetLocalSession = () => {
-    setCurrentUser(null); setAuthMode("login"); setAuthError("");
+    activateSession(null); setAuthMode("login"); setAuthError("");
     safeSet("session", null, false);
     try { window.storage.resetShared(); } catch (e) {}
   };
@@ -2058,8 +2150,6 @@ export default function App() {
     forgetLocalSession();
   };
   // Сервер сообщил, что сессия больше не действует (истекла, сменили пароль, сотрудника удалили)
-  const currentUserRef = useRef(null);
-  useEffect(() => { currentUserRef.current = currentUser; }, [currentUser]);
   useEffect(() => {
     const onExpired = () => {
       if (!currentUserRef.current) return;
@@ -2227,8 +2317,9 @@ export default function App() {
     }
     if (soundEnabled) playBeep();
     playVibrate(40);
-    await persistEntries([...entries, entry], { newEntry: entry });
-    setToast(`+${qty} × ${product.name}${opt.label ? " (" + opt.label + ")" : ""}`);
+    const result = await persistEntries([...entries, entry], { newEntry: entry });
+    showEntrySaved(result, `+${qty} × ${product.name}${opt.label ? " (" + opt.label + ")" : ""}`);
+    return result;
   };
 
   // Обёртка для быстрых сценариев (сканер, "Недавно упаковано") — там нет пошагового
@@ -2239,10 +2330,11 @@ export default function App() {
   // обычный ввод количества или через «Остатки»
   const addPieceEntryWithAutoPackaging = async (product, qty, option) => {
     const link = getPackagingLink(product.sku);
-    await addPieceEntry(product, qty, option, link ? link.mainId : null, link ? link.extraWorks : []);
+    const result = await addPieceEntry(product, qty, option, link ? link.mainId : null, link ? link.extraWorks : []);
+    if (!result || !["saved", "queued"].includes(result.status) || !sameEntryContext(result.context)) return;
     if (link && !isNoMaterialId(link.mainId)) {
       await deductPackagingStock(link.mainId, qty, product);
-    } else if (!link) {
+    } else if (!link && result.status === "saved") {
       setToast(`+${qty} × ${product.name} — упаковка для этого товара ещё не настроена, остаток не списан`);
     }
     // основная "без упаковки" — сознательный выбор "без упаковки", ничего списывать не нужно, и предупреждать незачем
@@ -2433,19 +2525,30 @@ export default function App() {
     };
     if (soundEnabled) playBeep(660, 130);
     playVibrate([30, 40, 30]);
-    await persistEntries([...entries, entry], { newEntry: entry });
-    setHoursInput("");
-    setToast(`Смена ${h} ч добавлена, ждёт подтверждения`);
+    const result = await persistEntries([...entries, entry], { newEntry: entry });
+    if (!sameEntryContext(result.context)) return;
+    if (["saved", "queued", "blocked"].includes(result.status)) setHoursInput("");
+    showEntrySaved(result, `Смена ${h} ч добавлена, ждёт подтверждения`);
   };
 
   const deleteEntry = async (id, opts = {}) => {
-    if (!currentUser) return;
+    if (!currentUser) return false;
+    const context = entryContext();
+    const pending = () => {
+      try { return entriesQueue.has(id, context.userId); } catch (e) { return true; }
+    };
+    if (pending()) {
+      setToast("Эта запись ещё ожидает отправки. Сначала дождитесь её сохранения на сервере.");
+      return false;
+    }
     const doDelete = async () => {
+      if (!sameEntryContext(context) || pending()) return false;
       const entry = entries.find((e) => e.id === id);
       const next = entries.map((e) => e.id === id
         ? { ...e, deletedAt: Date.now(), deletedBy: currentUser.name }
         : e);
-      await persistEntries(next);
+      const result = await persistEntries(next);
+      if (result.status !== "saved" || !sameEntryContext(context)) return false;
       // Если админ удаляет запись другого сотрудника — уведомляем его в личном чате
       if (entry && currentUser.role === "admin" && entry.employeeId && entry.employeeId !== currentUser.id) {
         const what = entry.type === "piece"
@@ -2453,12 +2556,19 @@ export default function App() {
           : `${entry.hours} ч (смена)`;
         await sendChatMessage(entry.employeeId, `Администратор удалил вашу запись от ${fmtDate(entry.date)}: ${what}`);
       }
+      return true;
     };
-    if (opts.skipConfirm) { await doDelete(); return; }
+    if (opts.skipConfirm) return doDelete();
     askConfirm("Удалить эту запись?", doDelete);
   };
 
   const approveHour = async (id) => {
+    try {
+      if (entriesQueue.has(id, currentUser && currentUser.id)) {
+        setToast("Сначала дождитесь отправки этой записи на сервер.");
+        return;
+      }
+    } catch (e) { setToast(e.message); return; }
     const next = entries.map((e) => e.id === id ? { ...e, approved: true } : e);
     await persistEntries(next);
   };
@@ -2474,8 +2584,10 @@ export default function App() {
   const lastEntry = todaysEntries[0] || null;
   const undoLastEntry = async () => {
     if (!lastEntry) return;
-    await deleteEntry(lastEntry.id, { skipConfirm: true });
-    setToast("Последняя запись отменена");
+    const context = entryContext();
+    if (await deleteEntry(lastEntry.id, { skipConfirm: true })) {
+      if (sameEntryContext(context)) setToast("Последняя запись отменена");
+    }
   };
 
   const todayTotals = useMemo(() => {
@@ -3034,11 +3146,15 @@ export default function App() {
           <button className="btn" style={{ padding: "6px 16px", fontSize: 13, fontWeight: 600, background: "#1a1a1a", color: "#fff", borderColor: "#1a1a1a" }} onClick={applyUpdate}>Обновить</button>
         </div>
       )}
-      {(!isOnline || pendingSyncCount > 0) && (
-        <div style={{ textAlign: "center", padding: "6px 10px", fontSize: 12, background: !isOnline ? "var(--danger)" : "var(--accent)", color: "#1a1a1a", fontWeight: 500 }}>
-          {!isOnline
-            ? (pendingSyncCount > 0 ? `📴 Нет связи — ждут отправки: ${pendingSyncCount}` : "📴 Нет связи — данные могут быть неактуальны")
-            : `⏳ Отправка накопленных записей: ${pendingSyncCount}...`}
+      {(!isOnline || pendingSyncCount > 0 || entrySyncState.storageError) && (
+        <div role="status" style={{ textAlign: "center", padding: "8px 10px", fontSize: 12, background: !isOnline || entrySyncState.blockedCount || entrySyncState.storageError ? "var(--danger)" : "var(--accent)", color: "#1a1a1a", fontWeight: 500 }}>
+          <div>{entrySyncState.storageError || (!isOnline
+            ? (pendingSyncCount > 0 ? `📴 Нет связи — сохранены на устройстве, ждут отправки: ${pendingSyncCount}` : "📴 Нет связи — данные могут быть неактуальны")
+            : entrySyncState.sending ? `⏳ Отправляются записи: ${pendingSyncCount}`
+            : entrySyncState.blockedCount ? `⚠️ Ожидают отправки: ${pendingSyncCount}. Требуют внимания: ${entrySyncState.blockedCount}`
+            : `⏳ Сохранены на устройстве, ожидают отправки: ${pendingSyncCount}`)}</div>
+          {entrySyncState.blockedCount > 0 && <div style={{ marginTop: 4 }}>{entrySyncState.error}</div>}
+          {isOnline && pendingSyncCount > 0 && <button className="btn" style={{ marginTop: 6, padding: "4px 10px", fontSize: 12 }} disabled={entrySyncState.sending} onClick={() => syncOfflineQueue({ retryBlocked: true, notify: true })}>Повторить отправку</button>}
         </div>
       )}
       <div style={{ height: 6, background: "repeating-linear-gradient(45deg, var(--accent) 0 10px, var(--bg) 10px 20px)" }} />

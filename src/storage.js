@@ -18,26 +18,51 @@ const MIRROR_PREFIX = "packer-kv-mirror:";
 
 export function createStorage({ fetchFn, ls, onAuthExpired }) {
   const cache = new Map(); // key → { etag, result } — последнее, что отдал сервер
+  let generation = 0;
+
+  // Запрос мог начаться до выхода или смены пользователя. Его поздний ответ не
+  // должен вернуть старые данные в кэш или завершить уже новую сессию.
+  const checkGeneration = (expected) => {
+    if (expected === generation) return;
+    const err = new Error("Сессия изменилась — ответ прежнего запроса не используется");
+    err.status = 401;
+    err.sessionChanged = true;
+    throw err;
+  };
 
   // Сетевая ошибка (нет связи / сервер недоступен) — у неё нет числового .status.
   // Настоящий ответ сервера с ошибкой (403, 500...) — это не "нет связи", подменять
   // его старыми данными из кэша нельзя.
   const isNetworkError = (err) => !err || typeof err.status !== "number";
 
-  async function request(path, options = {}) {
+  async function request(path, options = {}, expected = generation) {
+    checkGeneration(expected);
     const headers = { "X-Requested-With": "packer-tracker", ...(options.headers || {}) };
     if (options.body !== undefined) headers["Content-Type"] = "application/json";
-    const res = await fetchFn(path, { ...options, headers, credentials: "same-origin" });
+    let res;
+    try { res = await fetchFn(path, { ...options, headers, credentials: "same-origin" }); }
+    catch (err) { checkGeneration(expected); throw err; }
+    checkGeneration(expected);
     if (res.status === 304) return res;
     if (!res.ok) {
       let message = "Ошибка " + res.status;
       try { const data = await res.json(); if (data && data.error) message = data.error; } catch (e) {}
+      checkGeneration(expected);
       if (res.status === 401 && onAuthExpired) onAuthExpired();
       const err = new Error(message);
       err.status = res.status;
       throw err;
     }
     return res;
+  }
+
+  async function readJSON(res, expected) {
+    checkGeneration(expected);
+    let data;
+    try { data = await res.json(); }
+    catch (err) { checkGeneration(expected); throw err; }
+    checkGeneration(expected);
+    return data;
   }
 
   const mirrorSet = (key, result) => {
@@ -51,16 +76,20 @@ export function createStorage({ fetchFn, ls, onAuthExpired }) {
         if (raw === null) throw new Error("not found");
         return { key, value: raw, shared: false };
       }
+      const expected = generation;
       const cached = cache.get(key);
       try {
-        const res = await request(`/api/kv/${encodeURIComponent(key)}`, cached ? { headers: { "If-None-Match": cached.etag } } : {});
+        const res = await request(`/api/kv/${encodeURIComponent(key)}`, cached ? { headers: { "If-None-Match": cached.etag } } : {}, expected);
+        checkGeneration(expected);
         if (res.status === 304 && cached) return { ...cached.result, notModified: true };
-        const result = await res.json();
+        const result = await readJSON(res, expected);
+        checkGeneration(expected);
         const etag = res.headers.get("ETag");
         if (etag) cache.set(key, { etag, result }); else cache.delete(key);
         mirrorSet(key, result);
         return result;
       } catch (err) {
+        checkGeneration(expected);
         if (isNetworkError(err)) {
           const mirrored = ls.getItem(MIRROR_PREFIX + key);
           if (mirrored !== null) return { ...JSON.parse(mirrored), offline: true };
@@ -72,9 +101,11 @@ export function createStorage({ fetchFn, ls, onAuthExpired }) {
     // Запись общих данных изменениями. next — новое значение (объект/массив),
     // base — то значение, из которого оно получено (undefined — "на сервере ещё ничего нет").
     async setShared(key, next, base) {
+      const expected = generation;
       const ops = diffValues(base, next);
       if (ops === null) return { key, shared: true, unchanged: true };
-      await request(`/api/kv/${encodeURIComponent(key)}/patch`, { method: "POST", body: JSON.stringify({ ops }) });
+      await request(`/api/kv/${encodeURIComponent(key)}/patch`, { method: "POST", body: JSON.stringify({ ops }) }, expected);
+      checkGeneration(expected);
       cache.delete(key); // на сервере теперь новая версия — при следующем чтении скачаем её
       // Копию "на случай без связи" обновляем только для небольших разделов, которые
       // приложение читает целиком; записи и чат читаются выборками (см. getCached)
@@ -89,7 +120,9 @@ export function createStorage({ fetchFn, ls, onAuthExpired }) {
         ls.setItem(LOCAL_PREFIX + key, value);
         return { key, value, shared: false };
       }
-      await request(`/api/kv/${encodeURIComponent(key)}`, { method: "PUT", body: JSON.stringify({ value }) });
+      const expected = generation;
+      await request(`/api/kv/${encodeURIComponent(key)}`, { method: "PUT", body: JSON.stringify({ value }) }, expected);
+      checkGeneration(expected);
       cache.delete(key);
       mirrorSet(key, { key, value, shared: true });
       return { key, value, shared: true };
@@ -100,10 +133,13 @@ export function createStorage({ fetchFn, ls, onAuthExpired }) {
         ls.removeItem(LOCAL_PREFIX + key);
         return { key, deleted: true, shared: false };
       }
-      const res = await request(`/api/kv/${encodeURIComponent(key)}`, { method: "DELETE" });
+      const expected = generation;
+      const res = await request(`/api/kv/${encodeURIComponent(key)}`, { method: "DELETE" }, expected);
+      const result = await readJSON(res, expected);
+      checkGeneration(expected);
       cache.delete(key);
       ls.removeItem(MIRROR_PREFIX + key);
-      return res.json();
+      return result;
     },
 
     async list(prefix, shared) {
@@ -118,9 +154,10 @@ export function createStorage({ fetchFn, ls, onAuthExpired }) {
         }
         return { keys, prefix, shared: false };
       }
+      const expected = generation;
       const qs = prefix ? `?prefix=${encodeURIComponent(prefix)}` : "";
-      const res = await request(`/api/kv${qs}`);
-      return res.json();
+      const res = await request(`/api/kv${qs}`, {}, expected);
+      return readJSON(res, expected);
     },
 
     // Чтение по адресу сервера с теми же удобствами, что и у get(): ответ "не изменилось"
@@ -128,17 +165,21 @@ export function createStorage({ fetchFn, ls, onAuthExpired }) {
     // mirrorKey — под каким именем хранить запасную копию (адрес может меняться, например
     // из-за даты в параметрах, а копия нужна одна).
     async getCached(path, mirrorKey) {
+      const expected = generation;
       const cacheKey = "api:" + path;
       const cached = cache.get(cacheKey);
       try {
-        const res = await request(path, cached ? { headers: { "If-None-Match": cached.etag } } : {});
+        const res = await request(path, cached ? { headers: { "If-None-Match": cached.etag } } : {}, expected);
+        checkGeneration(expected);
         if (res.status === 304 && cached) return { data: cached.result, notModified: true };
-        const data = await res.json();
+        const data = await readJSON(res, expected);
+        checkGeneration(expected);
         const etag = res.headers.get("ETag");
         if (etag) cache.set(cacheKey, { etag, result: data }); else cache.delete(cacheKey);
         if (mirrorKey) mirrorSet("api:" + mirrorKey, data);
         return { data };
       } catch (err) {
+        checkGeneration(expected);
         if (isNetworkError(err) && mirrorKey) {
           const mirrored = ls.getItem(MIRROR_PREFIX + "api:" + mirrorKey);
           if (mirrored !== null) return { data: JSON.parse(mirrored), offline: true };
@@ -149,13 +190,15 @@ export function createStorage({ fetchFn, ls, onAuthExpired }) {
 
     // Запрос к остальным адресам сервера (вход, регистрация, Ozon и т.д.)
     async api(path, body, method) {
-      const res = await request(path, { method: method || (body !== undefined ? "POST" : "GET"), body: body !== undefined ? JSON.stringify(body) : undefined });
-      return res.json();
+      const expected = generation;
+      const res = await request(path, { method: method || (body !== undefined ? "POST" : "GET"), body: body !== undefined ? JSON.stringify(body) : undefined }, expected);
+      return readJSON(res, expected);
     },
 
     // Смена пользователя на этом устройстве (выход / вход под другим логином): то, что
     // было скачано для прежнего пользователя, новому показывать нельзя
     resetShared() {
+      generation++;
       cache.clear();
       const toRemove = [];
       for (let i = 0; i < ls.length; i++) {
